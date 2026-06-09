@@ -2,6 +2,7 @@ import AppKit
 
 class StatusBarApp: NSObject, NSApplicationDelegate {
     var statusBarItem: NSStatusItem!
+    var statusMenuItem: NSMenuItem!
     var timer: Timer?
     var animTimer: Timer?
     let statusFilePath = "/tmp/poke-mcp.status"
@@ -13,32 +14,84 @@ class StatusBarApp: NSObject, NSApplicationDelegate {
         statusBarItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusBarItem.button?.title = "🌴"
         
-        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in self.updateStatus() }
-        animTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { _ in self.animate() }
-        
         let menu = NSMenu()
-        menu.addItem(NSMenuItem(title: "Poke MCP Bridge", action: nil, keyEquivalent: ""))
+        statusMenuItem = NSMenuItem(title: "Status: Idle", action: nil, keyEquivalent: "")
+        menu.addItem(statusMenuItem)
+        menu.addItem(NSMenuItem.separator())
+        
+        menu.addItem(NSMenuItem(title: "Restart Bridge", action: #selector(restartBridge), keyEquivalent: "r"))
+        menu.addItem(NSMenuItem(title: "Open Project Folder", action: #selector(openProjectFolder), keyEquivalent: "o"))
+        menu.addItem(NSMenuItem(title: "Tail Logs", action: #selector(tailLogs), keyEquivalent: "t"))
+        menu.addItem(NSMenuItem(title: "Copy SSE URL", action: #selector(copySSEURL), keyEquivalent: "c"))
+        
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         statusBarItem.menu = menu
+
+        let t = Timer(timeInterval: 0.1, repeats: true) { _ in self.updateStatus() }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+
+        let at = Timer(timeInterval: 0.05, repeats: true) { _ in self.animate() }
+        RunLoop.main.add(at, forMode: .common)
+        animTimer = at
     }
 
     @objc func updateStatus() {
         let fileManager = FileManager.default
         if !fileManager.fileExists(atPath: statusFilePath) {
             statusBarItem.button?.alphaValue = 0.2
+            statusMenuItem.title = "Status: Disconnected"
             return
         }
 
         do {
-            let status = try String(contentsOfFile: statusFilePath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
-            isBusy = (status == "busy")
-            if !isBusy {
+            let content = try String(contentsOfFile: statusFilePath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+            if content.hasPrefix("busy:") {
+                isBusy = true
+                let tools = content.replacingOccurrences(of: "busy:", with: "")
+                statusMenuItem.title = "Status: Busy (\(tools))"
+            } else if content == "busy" {
+                isBusy = true
+                statusMenuItem.title = "Status: Busy"
+            } else {
+                isBusy = false
                 statusBarItem.button?.alphaValue = 1.0
+                statusMenuItem.title = "Status: Idle"
             }
         } catch {
             statusBarItem.button?.alphaValue = 0.2
+            statusMenuItem.title = "Status: Error"
         }
+    }
+
+    @objc func restartBridge() {
+        let script = "launchctl kickstart -k gui/\(getuid())/dev.caseymcdougal.bashmcp"
+        shell(script)
+    }
+
+    @objc func openProjectFolder() {
+        shell("open /Users/caseymcdougal/local-bash-mcp")
+    }
+
+    @objc func tailLogs() {
+        shell("osascript -e 'tell application \"Terminal\" to do script \"tail -f /Users/caseymcdougal/local-bash-mcp/err.log\"'")
+    }
+
+    @objc func copySSEURL() {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString("http://127.0.0.1:3000/sse", forType: .string)
+    }
+
+    @discardableResult
+    func shell(_ command: String) -> Int32 {
+        let task = Process()
+        task.launchPath = "/bin/zsh"
+        task.arguments = ["-c", command]
+        task.launch()
+        task.waitUntilExit()
+        return task.terminationStatus
     }
 
     @objc func animate() {

@@ -40,23 +40,32 @@ const CHECK_INTERVAL = 1000 * 60 * 60; // 1 hour
 const STARTED = Date.now();
 
 // --- Status Tracking ---------------------------------------------------------
-let activeTools = 0;
-function updateStatusFile(status: "busy" | "idle") {
+const runningTools: string[] = [];
+function updateStatusFile(status: "busy" | "idle", toolName?: string) {
   try {
-    writeFileSync(STATUS_FILE, status, "utf8");
+    if (toolName) {
+      if (status === "busy") {
+        if (!runningTools.includes(toolName)) runningTools.push(toolName);
+      } else {
+        const idx = runningTools.indexOf(toolName);
+        if (idx !== -1) runningTools.splice(idx, 1);
+      }
+    }
+
+    if (runningTools.length > 0) {
+      writeFileSync(STATUS_FILE, `busy:${runningTools.join(",")}`, "utf8");
+    } else {
+      writeFileSync(STATUS_FILE, "idle", "utf8");
+    }
   } catch {}
 }
 
-async function withStatusTracking<T>(fn: () => Promise<T>): Promise<T> {
-  activeTools++;
-  updateStatusFile("busy");
+async function withStatusTracking<T>(toolName: string, fn: () => Promise<T>): Promise<T> {
+  updateStatusFile("busy", toolName);
   try {
     return await fn();
   } finally {
-    activeTools = Math.max(0, activeTools - 1);
-    if (activeTools === 0) {
-      updateStatusFile("idle");
-    }
+    updateStatusFile("idle", toolName);
   }
 }
 
@@ -259,7 +268,7 @@ function buildServer(): McpServer {
       timeoutMs: z.number().int().positive().max(MAX_TIMEOUT).optional().describe(`Timeout in ms (default 60000, max ${MAX_TIMEOUT}). For tasks longer than this use run_background.`),
     },
     async ({ command, cwd, timeoutMs }) => {
-      return withStatusTracking(async () => {
+      return withStatusTracking("run_command", async () => {
         audit("run_command", { command, cwd, timeoutMs });
         const r = await sh(command, { cwd, timeoutMs });
         // Success on any clean exit OR ordinary non-zero. Only flag genuine
@@ -276,20 +285,22 @@ function buildServer(): McpServer {
     "Quick server health: uptime, disk (df -h /), memory, and live background-job count.",
     {},
     async () => {
-      const [disk, mem] = await Promise.all([
-        sh("df -h /"),
-        sh("top -l 1 -n 0 | grep -i PhysMem"),
-      ]);
-      const running = [...jobs.values()].filter((j) => j.status === "running").length;
-      return json({
-        status: "ok",
-        version: VERSION,
-        serverUptimeSec: Math.round((Date.now() - STARTED) / 1000),
-        hostUptimeSec: Math.round(os.uptime()),
-        loadAvg: os.loadavg(),
-        disk: disk.stdout.trim(),
-        memory: mem.stdout.trim() || `${Math.round(os.freemem() / 1e6)}MB free / ${Math.round(os.totalmem() / 1e6)}MB`,
-        jobs: { total: jobs.size, running },
+      return withStatusTracking("healthcheck", async () => {
+        const [disk, mem] = await Promise.all([
+          sh("df -h /"),
+          sh("top -l 1 -n 0 | grep -i PhysMem"),
+        ]);
+        const running = [...jobs.values()].filter((j) => j.status === "running").length;
+        return json({
+          status: "ok",
+          version: VERSION,
+          serverUptimeSec: Math.round((Date.now() - STARTED) / 1000),
+          hostUptimeSec: Math.round(os.uptime()),
+          loadAvg: os.loadavg(),
+          disk: disk.stdout.trim(),
+          memory: mem.stdout.trim() || `${Math.round(os.freemem() / 1e6)}MB free / ${Math.round(os.totalmem() / 1e6)}MB`,
+          jobs: { total: jobs.size, running },
+        });
       });
     }
   );
@@ -300,7 +311,7 @@ function buildServer(): McpServer {
     "Read a UTF-8 text file (max 1MB). Refuses binary files. Returns {path, size, truncated, content}.",
     { path: z.string().describe("Absolute or relative file path") },
     async ({ path }) => {
-      return withStatusTracking(async () => {
+      return withStatusTracking("read_file", async () => {
         audit("read_file", { path });
         try {
           const abs = resolve(path);
@@ -328,7 +339,7 @@ function buildServer(): McpServer {
       makeDirs: z.boolean().default(false).describe("Create missing parent directories"),
     },
     async ({ path, content, overwrite, makeDirs }) => {
-      return withStatusTracking(async () => {
+      return withStatusTracking("write_file", async () => {
         audit("write_file", { path, bytes: Buffer.byteLength(content), overwrite, makeDirs });
         try {
           const abs = resolve(path);
@@ -357,7 +368,7 @@ function buildServer(): McpServer {
       replace: z.string().describe("Replacement text"),
     },
     async ({ path, search, replace }) => {
-      return withStatusTracking(async () => {
+      return withStatusTracking("patch_file", async () => {
         audit("patch_file", { path });
         try {
           const abs = resolve(path);
@@ -387,7 +398,7 @@ function buildServer(): McpServer {
     "List a directory with metadata (size, mtime, isDirectory), sorted newest first.",
     { path: z.string().default(".").describe("Directory path") },
     async ({ path }) => {
-      return withStatusTracking(async () => {
+      return withStatusTracking("list_dir", async () => {
         try {
           const abs = resolve(path);
           const ents = await readdir(abs, { withFileTypes: true });
@@ -421,7 +432,7 @@ function buildServer(): McpServer {
     "High-level git status for a repo: branch, ahead/behind, staged/unstaged/untracked, clean flag.",
     { path: z.string().default(PROJECT_DIR).describe("Repo path") },
     async ({ path }) => {
-      return withStatusTracking(async () => {
+      return withStatusTracking("git_status", async () => {
         const abs = resolve(path);
         const r = await sh(`git -C ${JSON.stringify(abs)} status --porcelain=v2 --branch`);
       if (r.code !== 0) return fail({ error: r.stderr.trim() || "git failed", path: abs });
@@ -472,17 +483,19 @@ function buildServer(): McpServer {
       text: z.string().optional().describe("Text to write (required for write)"),
     },
     async ({ action, text }) => {
-      try {
-        if (action === "read") {
-          const r = await sh("pbpaste");
-          return json({ action, text: r.stdout });
+      return withStatusTracking("clipboard_op", async () => {
+        try {
+          if (action === "read") {
+            const r = await sh("pbpaste");
+            return json({ action, text: r.stdout });
+          }
+          if (text === undefined) return fail({ error: "text required for write" });
+          await pipeTo("pbcopy", [], text);
+          return json({ action, bytes: Buffer.byteLength(text) });
+        } catch (e: any) {
+          return fail({ error: e.message });
         }
-        if (text === undefined) return fail({ error: "text required for write" });
-        await pipeTo("pbcopy", [], text);
-        return json({ action, bytes: Buffer.byteLength(text) });
-      } catch (e: any) {
-        return fail({ error: e.message });
-      }
+      });
     }
   );
 
@@ -494,7 +507,7 @@ function buildServer(): McpServer {
       appName: z.string().describe("Application name, e.g. 'Safari'"),
     },
     async ({ action, appName }) => {
-      return withStatusTracking(async () => {
+      return withStatusTracking("control_app", async () => {
         audit("control_app", { action, appName });
         const name = JSON.stringify(appName);
         let cmd: string;
@@ -519,13 +532,15 @@ function buildServer(): McpServer {
       sound: z.string().optional().describe("Sound name, e.g. 'Glass', 'Ping', 'Submarine'"),
     },
     async ({ message, title, subtitle, sound }) => {
-      audit("notify", { title, message });
-      const esc = (s: string) => s.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-      let body = `display notification "${esc(message)}" with title "${esc(title)}"`;
-      if (subtitle) body += ` subtitle "${esc(subtitle)}"`;
-      if (sound) body += ` sound name "${esc(sound)}"`;
-      const r = await sh(`osascript -e ${JSON.stringify(body)}`);
-      return r.code === 0 ? json({ ok: true, title, message }) : fail({ ok: false, error: r.stderr.trim() });
+      return withStatusTracking("notify", async () => {
+        audit("notify", { title, message });
+        const esc = (s: string) => s.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+        let body = `display notification "${esc(message)}" with title "${esc(title)}"`;
+        if (subtitle) body += ` subtitle "${esc(subtitle)}"`;
+        if (sound) body += ` sound name "${esc(sound)}"`;
+        const r = await sh(`osascript -e ${JSON.stringify(body)}`);
+        return r.code === 0 ? json({ ok: true, title, message }) : fail({ ok: false, error: r.stderr.trim() });
+      });
     }
   );
 
@@ -538,7 +553,7 @@ function buildServer(): McpServer {
       rate: z.number().int().positive().max(500).optional().describe("Words per minute"),
     },
     async ({ text, voice, rate }) => {
-      return withStatusTracking(async () => {
+      return withStatusTracking("say", async () => {
         audit("say", { text, voice, rate });
         const args = ["say"];
         if (voice) args.push("-v", JSON.stringify(voice));
@@ -557,23 +572,25 @@ function buildServer(): McpServer {
       display: z.number().int().positive().optional().describe("Display number (1 = main). Omit for main."),
     },
     async ({ display }) => {
-      audit("screen_capture", { display });
-      const tmp = join(os.tmpdir(), `bashmcp-screen-${randomUUID().slice(0, 8)}.png`);
-      const dflag = display ? `-D ${display}` : "";
-      const r = await sh(`screencapture -x ${dflag} ${JSON.stringify(tmp)}`);
-      if (r.code !== 0) return fail({ ok: false, error: r.stderr.trim() || "screencapture failed (check Screen Recording permission for node)" });
-      try {
-        const buf = await readFile(tmp);
-        await sh(`rm -f ${JSON.stringify(tmp)}`);
-        return {
-          content: [
-            { type: "text" as const, text: JSON.stringify({ ok: true, bytes: buf.length }) },
-            { type: "image" as const, data: buf.toString("base64"), mimeType: "image/png" },
-          ],
-        };
-      } catch (e: any) {
-        return fail({ ok: false, error: e.message });
-      }
+      return withStatusTracking("screen_capture", async () => {
+        audit("screen_capture", { display });
+        const tmp = join(os.tmpdir(), `bashmcp-screen-${randomUUID().slice(0, 8)}.png`);
+        const dflag = display ? `-D ${display}` : "";
+        const r = await sh(`screencapture -x ${dflag} ${JSON.stringify(tmp)}`);
+        if (r.code !== 0) return fail({ ok: false, error: r.stderr.trim() || "screencapture failed (check Screen Recording permission for node)" });
+        try {
+          const buf = await readFile(tmp);
+          await sh(`rm -f ${JSON.stringify(tmp)}`);
+          return {
+            content: [
+              { type: "text" as const, text: JSON.stringify({ ok: true, bytes: buf.length }) },
+              { type: "image" as const, data: buf.toString("base64"), mimeType: "image/png" },
+            ],
+          };
+        } catch (e: any) {
+          return fail({ ok: false, error: e.message });
+        }
+      });
     }
   );
 
@@ -585,19 +602,21 @@ function buildServer(): McpServer {
       lines: z.number().int().positive().max(2000).default(100).describe("Lines from end"),
     },
     async ({ path, lines }) => {
-      try {
-        const targets = path
-          ? [resolve(path)]
-          : [join(PROJECT_DIR, "err.log"), join(PROJECT_DIR, "out.log")];
-        const out: Record<string, string> = {};
-        for (const t of targets) {
-          const r = await sh(`tail -n ${lines} ${JSON.stringify(t)}`);
-          out[basename(t)] = r.code === 0 ? r.stdout : `<error: ${r.stderr.trim()}>`;
+      return withStatusTracking("tail_logs", async () => {
+        try {
+          const targets = path
+            ? [resolve(path)]
+            : [join(PROJECT_DIR, "err.log"), join(PROJECT_DIR, "out.log")];
+          const out: Record<string, string> = {};
+          for (const t of targets) {
+            const r = await sh(`tail -n ${lines} ${JSON.stringify(t)}`);
+            out[basename(t)] = r.code === 0 ? r.stdout : `<error: ${r.stderr.trim()}>`;
+          }
+          return json({ lines, logs: out });
+        } catch (e: any) {
+          return fail({ error: e.message });
         }
-        return json({ lines, logs: out });
-      } catch (e: any) {
-        return fail({ error: e.message });
-      }
+      });
     }
   );
 
@@ -610,48 +629,50 @@ function buildServer(): McpServer {
       cwd: z.string().optional().describe("Working directory (absolute path)"),
     },
     async ({ command, cwd }) => {
-      audit("run_background", { command, cwd });
-      const id = randomUUID().slice(0, 8);
-      const outFile = join(os.tmpdir(), `bashmcp-job-${id}.out`);
-      const errFile = join(os.tmpdir(), `bashmcp-job-${id}.err`);
-      const job: Job = {
-        id,
-        command,
-        cwd,
-        startedAt: new Date().toISOString(),
-        status: "running",
-        outFile,
-        errFile,
-      };
-      try {
-        const child = spawn("/bin/zsh", ["-f", "-c", command], { env: childEnv(), cwd });
-        job.pid = child.pid;
-        const o = createWriteStream(outFile);
-        const e = createWriteStream(errFile);
-        child.stdout.pipe(o);
-        child.stderr.pipe(e);
-        child.on("exit", (code, signal) => {
-          job.status = signal ? "killed" : "exited";
-          job.code = code;
-          job.signal = signal;
-          job.endedAt = new Date().toISOString();
-          jobProcs.delete(id);
-        });
-        child.on("error", (err) => {
+      return withStatusTracking("run_background", async () => {
+        audit("run_background", { command, cwd });
+        const id = randomUUID().slice(0, 8);
+        const outFile = join(os.tmpdir(), `bashmcp-job-${id}.out`);
+        const errFile = join(os.tmpdir(), `bashmcp-job-${id}.err`);
+        const job: Job = {
+          id,
+          command,
+          cwd,
+          startedAt: new Date().toISOString(),
+          status: "running",
+          outFile,
+          errFile,
+        };
+        try {
+          const child = spawn("/bin/zsh", ["-f", "-c", command], { env: childEnv(), cwd });
+          job.pid = child.pid;
+          const o = createWriteStream(outFile);
+          const e = createWriteStream(errFile);
+          child.stdout.pipe(o);
+          child.stderr.pipe(e);
+          child.on("exit", (code, signal) => {
+            job.status = signal ? "killed" : "exited";
+            job.code = code;
+            job.signal = signal;
+            job.endedAt = new Date().toISOString();
+            jobProcs.delete(id);
+          });
+          child.on("error", (err) => {
+            job.status = "error";
+            job.error = err.message;
+            job.endedAt = new Date().toISOString();
+            jobProcs.delete(id);
+          });
+          jobs.set(id, job);
+          jobProcs.set(id, child);
+          return json({ jobId: id, pid: child.pid, status: "running" });
+        } catch (err: any) {
           job.status = "error";
           job.error = err.message;
-          job.endedAt = new Date().toISOString();
-          jobProcs.delete(id);
-        });
-        jobs.set(id, job);
-        jobProcs.set(id, child);
-        return json({ jobId: id, pid: child.pid, status: "running" });
-      } catch (err: any) {
-        job.status = "error";
-        job.error = err.message;
-        jobs.set(id, job);
-        return fail({ jobId: id, error: err.message });
-      }
+          jobs.set(id, job);
+          return fail({ jobId: id, error: err.message });
+        }
+      });
     }
   );
 
@@ -660,32 +681,34 @@ function buildServer(): McpServer {
     "Status of one background job, or list all jobs if no id given.",
     { jobId: z.string().optional().describe("Job id; omit to list all") },
     async ({ jobId }) => {
-      if (!jobId) {
+      return withStatusTracking("job_status", async () => {
+        if (!jobId) {
+          return json({
+            jobs: [...jobs.values()].map((j) => ({
+              jobId: j.id,
+              status: j.status,
+              command: j.command,
+              pid: j.pid,
+              startedAt: j.startedAt,
+              endedAt: j.endedAt,
+              code: j.code,
+            })),
+          });
+        }
+        const j = jobs.get(jobId);
+        if (!j) return fail({ error: "no such job", jobId });
         return json({
-          jobs: [...jobs.values()].map((j) => ({
-            jobId: j.id,
-            status: j.status,
-            command: j.command,
-            pid: j.pid,
-            startedAt: j.startedAt,
-            endedAt: j.endedAt,
-            code: j.code,
-          })),
+          jobId: j.id,
+          status: j.status,
+          command: j.command,
+          cwd: j.cwd,
+          pid: j.pid,
+          startedAt: j.startedAt,
+          endedAt: j.endedAt,
+          code: j.code,
+          signal: j.signal,
+          error: j.error,
         });
-      }
-      const j = jobs.get(jobId);
-      if (!j) return fail({ error: "no such job", jobId });
-      return json({
-        jobId: j.id,
-        status: j.status,
-        command: j.command,
-        cwd: j.cwd,
-        pid: j.pid,
-        startedAt: j.startedAt,
-        endedAt: j.endedAt,
-        code: j.code,
-        signal: j.signal,
-        error: j.error,
       });
     }
   );
@@ -698,18 +721,20 @@ function buildServer(): McpServer {
       lines: z.number().int().positive().max(5000).default(200).describe("Lines from end of each stream"),
     },
     async ({ jobId, lines }) => {
-      const j = jobs.get(jobId);
-      if (!j) return fail({ error: "no such job", jobId });
-      const readTail = async (f: string) => {
-        try {
-          const buf = await readFile(f, "utf8");
-          return tailLines(buf, lines);
-        } catch {
-          return "";
-        }
-      };
-      const [stdout, stderr] = await Promise.all([readTail(j.outFile), readTail(j.errFile)]);
-      return json({ jobId: j.id, status: j.status, code: j.code, stdout, stderr });
+      return withStatusTracking("job_output", async () => {
+        const j = jobs.get(jobId);
+        if (!j) return fail({ error: "no such job", jobId });
+        const readTail = async (f: string) => {
+          try {
+            const buf = await readFile(f, "utf8");
+            return tailLines(buf, lines);
+          } catch {
+            return "";
+          }
+        };
+        const [stdout, stderr] = await Promise.all([readTail(j.outFile), readTail(j.errFile)]);
+        return json({ jobId: j.id, status: j.status, code: j.code, stdout, stderr });
+      });
     }
   );
 
@@ -721,27 +746,29 @@ function buildServer(): McpServer {
       signal: z.enum(["SIGTERM", "SIGKILL", "SIGINT"]).default("SIGTERM").describe("Signal to send"),
     },
     async ({ jobId, signal }) => {
-      audit("job_kill", { jobId, signal });
-      const j = jobs.get(jobId);
-      if (!j) return fail({ error: "no such job", jobId });
-      const child = jobProcs.get(jobId);
-      if (!child || j.status !== "running") return json({ jobId, status: j.status, note: "not running" });
-      try {
-        child.kill(signal);
-        // Escalate to SIGKILL after 5s grace if still alive.
-        if (signal !== "SIGKILL") {
-          setTimeout(() => {
-            if (jobProcs.has(jobId)) {
-              try {
-                jobProcs.get(jobId)!.kill("SIGKILL");
-              } catch {}
-            }
-          }, 5000);
+      return withStatusTracking("job_kill", async () => {
+        audit("job_kill", { jobId, signal });
+        const j = jobs.get(jobId);
+        if (!j) return fail({ error: "no such job", jobId });
+        const child = jobProcs.get(jobId);
+        if (!child || j.status !== "running") return json({ jobId, status: j.status, note: "not running" });
+        try {
+          child.kill(signal);
+          // Escalate to SIGKILL after 5s grace if still alive.
+          if (signal !== "SIGKILL") {
+            setTimeout(() => {
+              if (jobProcs.has(jobId)) {
+                try {
+                  jobProcs.get(jobId)!.kill("SIGKILL");
+                } catch {}
+              }
+            }, 5000);
+          }
+          return json({ jobId, sent: signal, ok: true });
+        } catch (e: any) {
+          return fail({ jobId, error: e.message });
         }
-        return json({ jobId, sent: signal, ok: true });
-      } catch (e: any) {
-        return fail({ jobId, error: e.message });
-      }
+      });
     }
   );
 
