@@ -1,7 +1,7 @@
 import express from "express";
 import { execFile, spawn, ChildProcess } from "node:child_process";
 import { readFile, writeFile, readdir, stat, mkdir, appendFile } from "node:fs/promises";
-import { createWriteStream } from "node:fs";
+import { createWriteStream, writeFileSync } from "node:fs";
 import { resolve, join, basename, dirname } from "node:path";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
@@ -29,8 +29,38 @@ const MAX_BUFFER = 10 * 1024 * 1024; // 10MB stdout cap
 const MAX_READ = 1024 * 1024; // 1MB file read cap
 const PROJECT_DIR = "/Users/caseymcdougal/local-bash-mcp";
 const AUDIT_LOG = join(PROJECT_DIR, "audit.log");
+const STATUS_FILE = "/tmp/poke-mcp.status";
 
 const STARTED = Date.now();
+
+// --- Status Tracking ---------------------------------------------------------
+let activeTools = 0;
+function updateStatusFile(status: "busy" | "idle") {
+  try {
+    writeFileSync(STATUS_FILE, status, "utf8");
+  } catch {}
+}
+
+async function withStatusTracking<T>(fn: () => Promise<T>): Promise<T> {
+  activeTools++;
+  updateStatusFile("busy");
+  try {
+    return await fn();
+  } finally {
+    activeTools = Math.max(0, activeTools - 1);
+    if (activeTools === 0) {
+      updateStatusFile("idle");
+    }
+  }
+}
+
+// Initial status
+updateStatusFile("idle");
+
+// Cleanup on exit
+process.on("exit", () => updateStatusFile("idle"));
+process.on("SIGINT", () => { updateStatusFile("idle"); process.exit(0); });
+process.on("SIGTERM", () => { updateStatusFile("idle"); process.exit(0); });
 
 // Child env: inherit, force a clean PATH, and STRIP the bearer token so no
 // subprocess (or prompt-injected `echo $BASH_MCP_TOKEN`, `ps eww`, third-party
@@ -176,13 +206,15 @@ function buildServer(): McpServer {
       timeoutMs: z.number().int().positive().max(MAX_TIMEOUT).optional().describe(`Timeout in ms (default 60000, max ${MAX_TIMEOUT}). For tasks longer than this use run_background.`),
     },
     async ({ command, cwd, timeoutMs }) => {
-      audit("run_command", { command, cwd, timeoutMs });
-      const r = await sh(command, { cwd, timeoutMs });
-      // Success on any clean exit OR ordinary non-zero. Only flag genuine
-      // failures (timeout / buffer overflow) so the model doesn't misread
-      // a normal non-zero `grep`/`diff` as a tool error.
-      if (r.timedOut) return fail({ ...r, error: "command timed out" });
-      return json(r);
+      return withStatusTracking(async () => {
+        audit("run_command", { command, cwd, timeoutMs });
+        const r = await sh(command, { cwd, timeoutMs });
+        // Success on any clean exit OR ordinary non-zero. Only flag genuine
+        // failures (timeout / buffer overflow) so the model doesn't misread
+        // a normal non-zero `grep`/`diff` as a tool error.
+        if (r.timedOut) return fail({ ...r, error: "command timed out" });
+        return json(r);
+      });
     }
   );
 
@@ -215,19 +247,21 @@ function buildServer(): McpServer {
     "Read a UTF-8 text file (max 1MB). Refuses binary files. Returns {path, size, truncated, content}.",
     { path: z.string().describe("Absolute or relative file path") },
     async ({ path }) => {
-      audit("read_file", { path });
-      try {
-        const abs = resolve(path);
-        const st = await stat(abs);
-        if (!st.isFile()) return fail({ error: "not a file", path: abs });
-        const buf = await readFile(abs);
-        if (looksBinary(buf)) return fail({ error: "binary file refused", path: abs, size: st.size });
-        const truncated = buf.length > MAX_READ;
-        const content = buf.subarray(0, MAX_READ).toString("utf8");
-        return json({ path: abs, size: st.size, truncated, content });
-      } catch (e: any) {
-        return fail({ error: e.message, path });
-      }
+      return withStatusTracking(async () => {
+        audit("read_file", { path });
+        try {
+          const abs = resolve(path);
+          const st = await stat(abs);
+          if (!st.isFile()) return fail({ error: "not a file", path: abs });
+          const buf = await readFile(abs);
+          if (looksBinary(buf)) return fail({ error: "binary file refused", path: abs, size: st.size });
+          const truncated = buf.length > MAX_READ;
+          const content = buf.subarray(0, MAX_READ).toString("utf8");
+          return json({ path: abs, size: st.size, truncated, content });
+        } catch (e: any) {
+          return fail({ error: e.message, path });
+        }
+      });
     }
   );
 
@@ -241,21 +275,23 @@ function buildServer(): McpServer {
       makeDirs: z.boolean().default(false).describe("Create missing parent directories"),
     },
     async ({ path, content, overwrite, makeDirs }) => {
-      audit("write_file", { path, bytes: Buffer.byteLength(content), overwrite, makeDirs });
-      try {
-        const abs = resolve(path);
-        let existed = false;
+      return withStatusTracking(async () => {
+        audit("write_file", { path, bytes: Buffer.byteLength(content), overwrite, makeDirs });
         try {
-          await stat(abs);
-          existed = true;
-        } catch {}
-        if (existed && !overwrite) return fail({ error: "file exists; pass overwrite=true to replace", path: abs });
-        if (makeDirs) await mkdir(dirname(abs), { recursive: true });
-        await writeFile(abs, content, "utf8");
-        return json({ path: abs, bytes: Buffer.byteLength(content), created: !existed, overwritten: existed });
-      } catch (e: any) {
-        return fail({ error: e.message, path });
-      }
+          const abs = resolve(path);
+          let existed = false;
+          try {
+            await stat(abs);
+            existed = true;
+          } catch {}
+          if (existed && !overwrite) return fail({ error: "file exists; pass overwrite=true to replace", path: abs });
+          if (makeDirs) await mkdir(dirname(abs), { recursive: true });
+          await writeFile(abs, content, "utf8");
+          return json({ path: abs, bytes: Buffer.byteLength(content), created: !existed, overwritten: existed });
+        } catch (e: any) {
+          return fail({ error: e.message, path });
+        }
+      });
     }
   );
 
@@ -268,26 +304,28 @@ function buildServer(): McpServer {
       replace: z.string().describe("Replacement text"),
     },
     async ({ path, search, replace }) => {
-      audit("patch_file", { path });
-      try {
-        const abs = resolve(path);
-        const orig = await readFile(abs, "utf8");
-        const parts = orig.split(search);
-        const count = parts.length - 1;
-        if (count === 0) return fail({ error: "search string not found", path: abs });
-        if (count > 1) return fail({ error: `search string not unique (${count} matches)`, path: abs });
-        const updated = parts.join(replace);
-        await writeFile(abs, updated, "utf8");
-        return json({
-          path: abs,
-          replaced: 1,
-          bytesBefore: Buffer.byteLength(orig),
-          bytesAfter: Buffer.byteLength(updated),
-          diff: miniDiff(orig, updated),
-        });
-      } catch (e: any) {
-        return fail({ error: e.message, path });
-      }
+      return withStatusTracking(async () => {
+        audit("patch_file", { path });
+        try {
+          const abs = resolve(path);
+          const orig = await readFile(abs, "utf8");
+          const parts = orig.split(search);
+          const count = parts.length - 1;
+          if (count === 0) return fail({ error: "search string not found", path: abs });
+          if (count > 1) return fail({ error: `search string not unique (${count} matches)`, path: abs });
+          const updated = parts.join(replace);
+          await writeFile(abs, updated, "utf8");
+          return json({
+            path: abs,
+            replaced: 1,
+            bytesBefore: Buffer.byteLength(orig),
+            bytesAfter: Buffer.byteLength(updated),
+            diff: miniDiff(orig, updated),
+          });
+        } catch (e: any) {
+          return fail({ error: e.message, path });
+        }
+      });
     }
   );
 
@@ -296,30 +334,32 @@ function buildServer(): McpServer {
     "List a directory with metadata (size, mtime, isDirectory), sorted newest first.",
     { path: z.string().default(".").describe("Directory path") },
     async ({ path }) => {
-      try {
-        const abs = resolve(path);
-        const ents = await readdir(abs, { withFileTypes: true });
-        const rows = await Promise.all(
-          ents.map(async (e) => {
-            try {
-              const st = await stat(join(abs, e.name));
-              return {
-                name: e.name,
-                isDirectory: e.isDirectory(),
-                size: st.size,
-                mtime: st.mtime.toISOString(),
-                mtimeMs: st.mtimeMs,
-              };
-            } catch {
-              return { name: e.name, isDirectory: e.isDirectory(), size: 0, mtime: null, mtimeMs: 0 };
-            }
-          })
-        );
-        rows.sort((a, b) => b.mtimeMs - a.mtimeMs);
-        return json({ path: abs, count: rows.length, entries: rows.map(({ mtimeMs, ...r }) => r) });
-      } catch (e: any) {
-        return fail({ error: e.message, path });
-      }
+      return withStatusTracking(async () => {
+        try {
+          const abs = resolve(path);
+          const ents = await readdir(abs, { withFileTypes: true });
+          const rows = await Promise.all(
+            ents.map(async (e) => {
+              try {
+                const st = await stat(join(abs, e.name));
+                return {
+                  name: e.name,
+                  isDirectory: e.isDirectory(),
+                  size: st.size,
+                  mtime: st.mtime.toISOString(),
+                  mtimeMs: st.mtimeMs,
+                };
+              } catch {
+                return { name: e.name, isDirectory: e.isDirectory(), size: 0, mtime: null, mtimeMs: 0 };
+              }
+            })
+          );
+          rows.sort((a, b) => b.mtimeMs - a.mtimeMs);
+          return json({ path: abs, count: rows.length, entries: rows.map(({ mtimeMs, ...r }) => r) });
+        } catch (e: any) {
+          return fail({ error: e.message, path });
+        }
+      });
     }
   );
 
@@ -328,8 +368,9 @@ function buildServer(): McpServer {
     "High-level git status for a repo: branch, ahead/behind, staged/unstaged/untracked, clean flag.",
     { path: z.string().default(PROJECT_DIR).describe("Repo path") },
     async ({ path }) => {
-      const abs = resolve(path);
-      const r = await sh(`git -C ${JSON.stringify(abs)} status --porcelain=v2 --branch`);
+      return withStatusTracking(async () => {
+        const abs = resolve(path);
+        const r = await sh(`git -C ${JSON.stringify(abs)} status --porcelain=v2 --branch`);
       if (r.code !== 0) return fail({ error: r.stderr.trim() || "git failed", path: abs });
       let branch = "";
       let ahead = 0;
@@ -365,6 +406,7 @@ function buildServer(): McpServer {
         untracked,
         clean: staged.length === 0 && unstaged.length === 0 && untracked.length === 0,
       });
+    });
     }
   );
 
@@ -399,16 +441,18 @@ function buildServer(): McpServer {
       appName: z.string().describe("Application name, e.g. 'Safari'"),
     },
     async ({ action, appName }) => {
-      audit("control_app", { action, appName });
-      const name = JSON.stringify(appName);
-      let cmd: string;
-      if (action === "open") cmd = `open -a ${name}`;
-      else if (action === "quit") cmd = `osascript -e 'quit app ${name}'`;
-      else cmd = `osascript -e 'tell application ${name} to activate'`;
-      const r = await sh(cmd);
-      return r.code === 0
-        ? json({ action, appName, ok: true })
-        : fail({ action, appName, ok: false, error: r.stderr.trim() });
+      return withStatusTracking(async () => {
+        audit("control_app", { action, appName });
+        const name = JSON.stringify(appName);
+        let cmd: string;
+        if (action === "open") cmd = `open -a ${name}`;
+        else if (action === "quit") cmd = `osascript -e 'quit app ${name}'`;
+        else cmd = `osascript -e 'tell application ${name} to activate'`;
+        const r = await sh(cmd);
+        return r.code === 0
+          ? json({ action, appName, ok: true })
+          : fail({ action, appName, ok: false, error: r.stderr.trim() });
+      });
     }
   );
 
@@ -441,13 +485,15 @@ function buildServer(): McpServer {
       rate: z.number().int().positive().max(500).optional().describe("Words per minute"),
     },
     async ({ text, voice, rate }) => {
-      audit("say", { text, voice, rate });
-      const args = ["say"];
-      if (voice) args.push("-v", JSON.stringify(voice));
-      if (rate) args.push("-r", String(rate));
-      args.push(JSON.stringify(text));
-      const r = await sh(args.join(" "));
-      return r.code === 0 ? json({ ok: true, spoke: text }) : fail({ ok: false, error: r.stderr.trim() });
+      return withStatusTracking(async () => {
+        audit("say", { text, voice, rate });
+        const args = ["say"];
+        if (voice) args.push("-v", JSON.stringify(voice));
+        if (rate) args.push("-r", String(rate));
+        args.push(JSON.stringify(text));
+        const r = await sh(args.join(" "));
+        return r.code === 0 ? json({ ok: true, spoke: text }) : fail({ ok: false, error: r.stderr.trim() });
+      });
     }
   );
 
