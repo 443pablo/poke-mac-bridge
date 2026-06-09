@@ -1,0 +1,8 @@
+node_modules
+dist
+*.log
+com.poke.macbridge.plist
+.env
+.DS_Store
+build/
+
