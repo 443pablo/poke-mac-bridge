@@ -30,6 +30,7 @@ const MAX_READ = 1024 * 1024; // 1MB file read cap
 const PROJECT_DIR = "/Users/caseymcdougal/local-bash-mcp";
 const AUDIT_LOG = join(PROJECT_DIR, "audit.log");
 const STATUS_FILE = "/tmp/poke-mcp.status";
+const CHECK_INTERVAL = 1000 * 60 * 60; // 1 hour
 
 const STARTED = Date.now();
 
@@ -51,6 +52,28 @@ async function withStatusTracking<T>(fn: () => Promise<T>): Promise<T> {
     if (activeTools === 0) {
       updateStatusFile("idle");
     }
+  }
+}
+
+// --- Auto-update -------------------------------------------------------------
+async function checkForUpdates() {
+  try {
+    console.error("[update] Checking for updates...");
+    const pull = await sh("git pull", { cwd: PROJECT_DIR });
+    if (pull.code === 0 && (pull.stdout.includes("Updating") || !pull.stdout.includes("Already up to date"))) {
+      console.error("[update] Changes detected, building and restarting...");
+      audit("auto_update", { action: "pull", stdout: pull.stdout });
+      const build = await sh("npm run build", { cwd: PROJECT_DIR });
+      if (build.code === 0) {
+        console.error("[update] Build successful, exiting for LaunchAgent restart");
+        process.exit(0);
+      } else {
+        console.error("[update] Build failed", build.stderr);
+        audit("auto_update", { action: "build_failed", stderr: build.stderr });
+      }
+    }
+  } catch (e: any) {
+    console.error("[update] Error:", e.message);
   }
 }
 
@@ -735,6 +758,8 @@ app.post("/message", async (req, res) => {
   await transport.handlePostMessage(req, res);
 });
 
-app.listen(PORT, "127.0.0.1", () =>
-  console.error(`local-bash-mcp (SSE) v0.3.0 on 127.0.0.1:${PORT} — 17 tools`)
-);
+app.listen(PORT, "127.0.0.1", () => {
+  console.error(`local-bash-mcp (SSE) v0.3.0 on 127.0.0.1:${PORT} — 17 tools`);
+  checkForUpdates();
+  setInterval(checkForUpdates, CHECK_INTERVAL);
+});
