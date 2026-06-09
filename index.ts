@@ -9,6 +9,7 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
+import { selectEvictions, shouldRotateAudit } from "./maintenance.js";
 
 // --- Global config -----------------------------------------------------------
 // Per spec: disable TLS verification globally (server) and propagate to every
@@ -228,16 +229,7 @@ const MAINT_INTERVAL = 5 * 60_000;
 async function maintenance(): Promise<void> {
   // Evict finished jobs by age, then by count (oldest first), deleting their
   // /tmp output files so neither the Map nor /tmp grows without bound.
-  const now = Date.now();
-  const finished = [...jobs.values()].filter((j) => j.status !== "running");
-  const evict = new Set<string>();
-  for (const j of finished) {
-    if (j.endedAt && now - Date.parse(j.endedAt) > JOB_RETENTION_MS) evict.add(j.id);
-  }
-  const survivors = finished
-    .filter((j) => !evict.has(j.id))
-    .sort((a, b) => Date.parse(a.endedAt ?? a.startedAt) - Date.parse(b.endedAt ?? b.startedAt));
-  while (survivors.length > MAX_FINISHED_JOBS) evict.add(survivors.shift()!.id);
+  const evict = selectEvictions([...jobs.values()], Date.now(), JOB_RETENTION_MS, MAX_FINISHED_JOBS);
   for (const id of evict) {
     const j = jobs.get(id);
     if (j) {
@@ -249,7 +241,7 @@ async function maintenance(): Promise<void> {
   // Rotate the audit log if it has grown large (single backup, overwritten).
   try {
     const st = await stat(AUDIT_LOG);
-    if (st.size > AUDIT_MAX_BYTES) await rename(AUDIT_LOG, `${AUDIT_LOG}.1`).catch(() => {});
+    if (shouldRotateAudit(st.size, AUDIT_MAX_BYTES)) await rename(AUDIT_LOG, `${AUDIT_LOG}.1`).catch(() => {});
   } catch {}
 }
 
