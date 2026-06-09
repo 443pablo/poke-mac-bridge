@@ -1,5 +1,8 @@
 {
   "name": "local-bash-mcp",
+  "version": "0.3.0",
+  "description": "Poke Mac Bridge — secure SSE MCP server giving Poke programmatic access to a local macOS environment (17 tools).",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "build": "tsc",

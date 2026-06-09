@@ -1,8 +1,9 @@
 import express from "express";
 import { execFile, spawn, ChildProcess } from "node:child_process";
-import { readFile, writeFile, readdir, stat, mkdir, appendFile } from "node:fs/promises";
-import { createWriteStream, writeFileSync } from "node:fs";
+import { readFile, writeFile, readdir, stat, mkdir, appendFile, rm, rename } from "node:fs/promises";
+import { createWriteStream, writeFileSync, readFileSync } from "node:fs";
 import { resolve, join, basename, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -27,7 +28,10 @@ const HARD_TIMEOUT = 60_000; // 60s default cap
 const MAX_TIMEOUT = 300_000; // 5min ceiling for foreground run_command override
 const MAX_BUFFER = 10 * 1024 * 1024; // 10MB stdout cap
 const MAX_READ = 1024 * 1024; // 1MB file read cap
-const PROJECT_DIR = "/Users/caseymcdougal/local-bash-mcp";
+// Repo root, derived from this file's location (dist/index.js → up one) so a
+// stranger's `git clone && ./setup.sh` works without editing a hardcoded path.
+const PROJECT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const VERSION: string = JSON.parse(readFileSync(join(PROJECT_DIR, "package.json"), "utf8")).version;
 const AUDIT_LOG = join(PROJECT_DIR, "audit.log");
 const STATUS_FILE = "/tmp/poke-mcp.status";
 const CHECK_INTERVAL = 1000 * 60 * 60; // 1 hour
@@ -215,9 +219,43 @@ interface Job {
 const jobs = new Map<string, Job>();
 const jobProcs = new Map<string, ChildProcess>(); // live handles, not serialized
 
+// --- Maintenance: bound memory + disk over long uptime ----------------------
+const JOB_RETENTION_MS = 30 * 60_000; // keep finished job records + /tmp output 30min
+const MAX_FINISHED_JOBS = 50; // hard cap on retained finished jobs
+const AUDIT_MAX_BYTES = 5 * 1024 * 1024; // rotate audit.log past 5MB
+const MAINT_INTERVAL = 5 * 60_000;
+
+async function maintenance(): Promise<void> {
+  // Evict finished jobs by age, then by count (oldest first), deleting their
+  // /tmp output files so neither the Map nor /tmp grows without bound.
+  const now = Date.now();
+  const finished = [...jobs.values()].filter((j) => j.status !== "running");
+  const evict = new Set<string>();
+  for (const j of finished) {
+    if (j.endedAt && now - Date.parse(j.endedAt) > JOB_RETENTION_MS) evict.add(j.id);
+  }
+  const survivors = finished
+    .filter((j) => !evict.has(j.id))
+    .sort((a, b) => Date.parse(a.endedAt ?? a.startedAt) - Date.parse(b.endedAt ?? b.startedAt));
+  while (survivors.length > MAX_FINISHED_JOBS) evict.add(survivors.shift()!.id);
+  for (const id of evict) {
+    const j = jobs.get(id);
+    if (j) {
+      await rm(j.outFile, { force: true }).catch(() => {});
+      await rm(j.errFile, { force: true }).catch(() => {});
+    }
+    jobs.delete(id);
+  }
+  // Rotate the audit log if it has grown large (single backup, overwritten).
+  try {
+    const st = await stat(AUDIT_LOG);
+    if (st.size > AUDIT_MAX_BYTES) await rename(AUDIT_LOG, `${AUDIT_LOG}.1`).catch(() => {});
+  } catch {}
+}
+
 // --- Server ------------------------------------------------------------------
 function buildServer(): McpServer {
-  const server = new McpServer({ name: "local-bash-mcp", version: "0.3.0" });
+  const server = new McpServer({ name: "local-bash-mcp", version: VERSION });
 
   // A. Core ------------------------------------------------------------------
   server.tool(
@@ -253,7 +291,7 @@ function buildServer(): McpServer {
       const running = [...jobs.values()].filter((j) => j.status === "running").length;
       return json({
         status: "ok",
-        version: "0.3.0",
+        version: VERSION,
         serverUptimeSec: Math.round((Date.now() - STARTED) / 1000),
         hostUptimeSec: Math.round(os.uptime()),
         loadAvg: os.loadavg(),
@@ -724,7 +762,7 @@ const app = express();
 // Unauthenticated liveness probe — no token, no secrets. For tunnel/uptime
 // monitors so they don't have to hold the bearer.
 app.get("/health", (_req, res) => {
-  res.json({ ok: true, version: "0.3.0", uptimeSec: Math.round((Date.now() - STARTED) / 1000) });
+  res.json({ ok: true, version: VERSION, uptimeSec: Math.round((Date.now() - STARTED) / 1000) });
 });
 
 // Bearer gate on everything else. NOTE: no express.json() — SSEServerTransport
@@ -759,7 +797,8 @@ app.post("/message", async (req, res) => {
 });
 
 app.listen(PORT, "127.0.0.1", () => {
-  console.error(`local-bash-mcp (SSE) v0.3.0 on 127.0.0.1:${PORT} — 17 tools`);
+  console.error(`local-bash-mcp (SSE) v${VERSION} on 127.0.0.1:${PORT} — 17 tools`);
   checkForUpdates();
   setInterval(checkForUpdates, CHECK_INTERVAL);
+  setInterval(maintenance, MAINT_INTERVAL);
 });

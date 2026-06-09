@@ -23,6 +23,18 @@ npm install
 echo "🛠️ Compiling TypeScript..."
 npm run build
 
+# 3b. Build the optional menubar status app (non-fatal if Swift is unavailable)
+if command -v swiftc >/dev/null 2>&1; then
+    echo "🍴 Building menubar status app..."
+    if swiftc -O menubar.swift -o menubar 2>/dev/null; then
+        echo "   ✅ menubar built — run './menubar &' to show the 🌴 status icon."
+    else
+        echo "   ⚠️  menubar build failed — skipping (non-fatal)."
+    fi
+else
+    echo "🍴 swiftc not found — skipping menubar app (non-fatal)."
+fi
+
 # 4. Create LaunchAgent plist
 PLIST_PATH="$HOME/Library/LaunchAgents/com.poke.macbridge.plist"
 WORKING_DIR=$(pwd)
@@ -82,3 +94,7 @@ echo "4. Route to a domain: 'cloudflared tunnel route dns poke-bridge bridge.you
 echo "5. Run the tunnel: 'cloudflared tunnel run --url http://localhost:3000 poke-bridge'"
 echo ""
 echo "Finally, add the URL to your Poke account with the BASH_MCP_TOKEN."
+echo ""
+echo "🔐 Your BASH_MCP_TOKEN is shown above and stored ONLY in:"
+echo "   $PLIST_PATH"
+echo "   Never commit that file — it grants full shell access. (.gitignore already excludes *.plist.)"

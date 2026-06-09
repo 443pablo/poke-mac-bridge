@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Template LaunchAgent for the Poke Mac Bridge.
+  setup.sh generates the real plist at ~/Library/LaunchAgents/com.poke.macbridge.plist
+  with these placeholders filled in. Do NOT commit a filled-in copy — it holds your
+  bearer token in plaintext.
+
+    __NODE__         absolute path to node            (e.g. /opt/homebrew/bin/node)
+    __WORKDIR__      absolute path to this repo        (e.g. /Users/you/local-bash-mcp)
+    __TOKEN__        BASH_MCP_TOKEN (openssl rand -hex 32)
+    __PATH__         PATH for the agent's subshells
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.poke.macbridge</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__NODE__</string>
+        <string>__WORKDIR__/dist/index.js</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>BASH_MCP_TOKEN</key>
+        <string>__TOKEN__</string>
+        <key>PORT</key>
+        <string>3000</string>
+        <key>PATH</key>
+        <string>__PATH__</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>WorkingDirectory</key>
+    <string>__WORKDIR__</string>
+    <key>StandardOutPath</key>
+    <string>__WORKDIR__/out.log</string>
+    <key>StandardErrorPath</key>
+    <string>__WORKDIR__/err.log</string>
+</dict>
+</plist>
