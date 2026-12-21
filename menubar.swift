@@ -79,12 +79,12 @@ class StatusBarApp: NSObject, NSApplicationDelegate {
     @objc func tailLogs() {
         let logPath = URL(fileURLWithPath: projectDirectory).appendingPathComponent("err.log").path
         let commandPath = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("poke-mac-bridge-tail-logs.command")
-        let script = "#!/bin/zsh\nexec /usr/bin/tail -f \"\(logPath.replacingOccurrences(of: "\"", with: "\\\""))\"\n"
+        let quotedLogPath = "'" + logPath.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let script = "#!/bin/zsh\nexec /usr/bin/tail -f \(quotedLogPath)\n"
         do {
             try script.write(to: commandPath, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: commandPath.path)
-            let workspace = NSWorkspace.shared
-            if !workspace.open(commandPath) {
+            if !NSWorkspace.shared.open(commandPath) {
                 shell("open \"\(commandPath.path)\"")
             }
         } catch {
@@ -98,18 +98,12 @@ class StatusBarApp: NSObject, NSApplicationDelegate {
         pasteboard.setString("http://127.0.0.1:3000/sse", forType: .string)
     }
 
-    func runAppleScript(_ source: String) {
-        let script = NSAppleScript(source: source)
-        var error: NSDictionary?
-        script?.executeAndReturnError(&error)
-    }
-
     @discardableResult
     func shell(_ command: String) -> Int32 {
         let task = Process()
-        task.launchPath = "/bin/zsh"
+        task.executableURL = URL(fileURLWithPath: "/bin/zsh")
         task.arguments = ["-c", command]
-        task.launch()
+        try? task.run()
         task.waitUntilExit()
         return task.terminationStatus
     }
