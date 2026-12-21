@@ -9,6 +9,10 @@ class StatusBarApp: NSObject, NSApplicationDelegate {
     var isBusy = false
     var opacity: CGFloat = 1.0
     var increasing = false
+    private let homeDirectory = FileManager.default.homeDirectoryForCurrentUser.path
+    private var projectDirectory: String {
+        URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusBarItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -50,7 +54,7 @@ class StatusBarApp: NSObject, NSApplicationDelegate {
             if content.hasPrefix("busy:") {
                 isBusy = true
                 let tools = content.replacingOccurrences(of: "busy:", with: "")
-                statusMenuItem.title = "Status: Busy (\(tools))"
+                statusMenuItem.title = "Status: Busy (\\(tools))"
             } else if content == "busy" {
                 isBusy = true
                 statusMenuItem.title = "Status: Busy"
@@ -66,30 +70,25 @@ class StatusBarApp: NSObject, NSApplicationDelegate {
     }
 
     @objc func restartBridge() {
-        let script = "launchctl kickstart -k gui/\(getuid())/dev.caseymcdougal.bashmcp"
-        shell(script)
+        shell("launchctl kickstart -k gui/\\(getuid())/com.poke.macbridge")
     }
 
     @objc func openProjectFolder() {
-        shell("open /Users/caseymcdougal/local-bash-mcp")
+        shell("open \\\(projectDirectory)")
     }
 
     @objc func tailLogs() {
-        shell("osascript -e 'tell application \"Terminal\" to do script \"tail -f /Users/caseymcdougal/local-bash-mcp/err.log\"'")
-    }
-
-    @objc func copySSEURL() {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString("http://127.0.0.1:3000/sse", forType: .string)
+        let logPath = URL(fileURLWithPath: projectDirectory).appendingPathComponent("err.log").path
+        let escapedLogPath = logPath.replacingOccurrences(of: "\\\\", with: "\\\\\\\\").replacingOccurrences(of: "\\\"", with: "\\\\\\\"")
+        shell("osascript -e 'tell application \\\"Terminal\\\" to do script \\\"tail -f \\\(escapedLogPath)\\\"'")
     }
 
     @discardableResult
     func shell(_ command: String) -> Int32 {
         let task = Process()
-        task.launchPath = "/bin/zsh"
+        task.executableURL = URL(fileURLWithPath: "/bin/zsh")
         task.arguments = ["-c", command]
-        task.launch()
+        try? task.run()
         task.waitUntilExit()
         return task.terminationStatus
     }

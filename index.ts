@@ -82,7 +82,7 @@ function childEnv(): NodeJS.ProcessEnv {
 }
 
 function audit(tool: string, detail: unknown): void {
-  const line = JSON.stringify({ ts: new Date().toISOString(), tool, detail }) + "\n";
+  const line = JSON.stringify({ ts: new Date().toISOString(), tool, detail }) + "\\n";
   appendFile(AUDIT_LOG, line).catch(() => {});
 }
 
@@ -116,13 +116,13 @@ const json = (obj: unknown) => ({ content: [{ type: "text" as const, text: JSON.
 const fail = (obj: unknown) => ({ isError: true, content: [{ type: "text" as const, text: JSON.stringify(obj, null, 2) }] });
 
 function miniDiff(oldStr: string, newStr: string): string {
-  const a = oldStr.split("\n"); const b = newStr.split("\n");
+  const a = oldStr.split("\\n"); const b = newStr.split("\\n");
   let p = 0; while (p < a.length && p < b.length && a[p] === b[p]) p++;
   let s = 0; while (s < a.length - p && s < b.length - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
   const lines: string[] = [`@@ -${p + 1},${a.length - p - s} +${p + 1},${b.length - p - s} @@`];
   for (let i = p; i < a.length - s; i++) lines.push(`-${a[i]}`);
   for (let i = p; i < b.length - s; i++) lines.push(`+${b[i]}`);
-  return lines.join("\n");
+  return lines.join("\\n");
 }
 
 function looksBinary(buf: Buffer): boolean {
@@ -132,8 +132,8 @@ function looksBinary(buf: Buffer): boolean {
 }
 
 function tailLines(s: string, n: number): string {
-  const lines = s.split("\n");
-  return lines.slice(Math.max(0, lines.length - n)).join("\n");
+  const lines = s.split("\\n");
+  return lines.slice(Math.max(0, lines.length - n)).join("\\n");
 }
 
 interface Job { id: string; command: string; cwd?: string; pid?: number; startedAt: string; endedAt?: string; status: "running" | "exited" | "killed" | "error"; code?: number | null; signal?: string | null; error?: string; outFile: string; errFile: string; }
@@ -262,42 +262,42 @@ function buildServer(): McpServer {
 
   server.tool("mouse_move", "Move mouse", { x: z.number(), y: z.number() }, async ({ x, y }) => {
     return withStatusTracking("mouse_move", async () => {
-      const r = await sh(`/Users/caseymcdougal/local-bash-mcp/mac_control move ${x} ${y}`);
+      const r = await sh(`"${join(PROJECT_DIR, "mac_control")}" move ${x} ${y}`);
       return json({ ok: r.code === 0 });
     });
   });
 
   server.tool("mouse_click", "Click mouse", { x: z.number(), y: z.number() }, async ({ x, y }) => {
     return withStatusTracking("mouse_click", async () => {
-      const r = await sh(`/Users/caseymcdougal/local-bash-mcp/mac_control click ${x} ${y}`);
+      const r = await sh(`"${join(PROJECT_DIR, "mac_control")}" click ${x} ${y}`);
       return json({ ok: r.code === 0 });
     });
   });
 
   server.tool("mouse_drag", "Drag mouse", { x: z.number(), y: z.number() }, async ({ x, y }) => {
     return withStatusTracking("mouse_drag", async () => {
-      const r = await sh(`/Users/caseymcdougal/local-bash-mcp/mac_control drag ${x} ${y}`);
+      const r = await sh(`"${join(PROJECT_DIR, "mac_control")}" drag ${x} ${y}`);
       return json({ ok: r.code === 0 });
     });
   });
 
   server.tool("keyboard_type", "Type text", { text: z.string() }, async ({ text }) => {
     return withStatusTracking("keyboard_type", async () => {
-      const r = await sh(`/Users/caseymcdougal/local-bash-mcp/mac_control type ${JSON.stringify(text)}`);
+      const r = await sh(`"${join(PROJECT_DIR, "mac_control")}" type ${JSON.stringify(text)}`);
       return json({ ok: r.code === 0 });
     });
   });
 
   server.tool("list_windows", "List windows", {}, async () => {
     return withStatusTracking("list_windows", async () => {
-      const r = await sh("/Users/caseymcdougal/local-bash-mcp/mac_control list-windows");
+      const r = await sh(`"${join(PROJECT_DIR, "mac_control")}" list-windows`);
       return json(JSON.parse(r.stdout));
     });
   });
 
   server.tool("get_screen_bounds", "Screen bounds", {}, async () => {
     return withStatusTracking("get_screen_bounds", async () => {
-      const r = await sh("/Users/caseymcdougal/local-bash-mcp/mac_control screen-info");
+      const r = await sh(`"${join(PROJECT_DIR, "mac_control")}" screen-info`);
       return json(JSON.parse(r.stdout));
     });
   });
