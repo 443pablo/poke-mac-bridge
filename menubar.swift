@@ -80,15 +80,20 @@ class StatusBarApp: NSObject, NSApplicationDelegate {
         let logPath = URL(fileURLWithPath: projectDirectory).appendingPathComponent("err.log").path
         let commandPath = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("poke-mac-bridge-tail-logs.command")
         let quotedLogPath = "'" + logPath.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        let script = "#!/bin/zsh\nexec /usr/bin/tail -f \(quotedLogPath)\n"
+        let script = "#!/bin/zsh\nLOG_PATH=\(quotedLogPath)\nclear\necho \"=== Poke Mac Bridge Live Logs ===\"\ntail -f \"$LOG_PATH\"\n"
         do {
             try script.write(to: commandPath, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: commandPath.path)
-            if !NSWorkspace.shared.open(commandPath) {
+            if let itermURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.googlecode.iterm2") {
+                let configuration = NSWorkspace.OpenConfiguration()
+                NSWorkspace.shared.open([commandPath], withApplicationAt: itermURL, configuration: configuration) { _, error in
+                    if let error = error { NSLog("Unable to open logs in iTerm2: \(error)") }
+                }
+            } else if !NSWorkspace.shared.open(commandPath) {
                 shell("open \"\(commandPath.path)\"")
             }
         } catch {
-            NSLog("Unable to open log tail command: \(error)")
+            NSLog("Unable to create log tail command: \(error)")
         }
     }
 

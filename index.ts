@@ -54,9 +54,33 @@ function updateStatusFile(status: "busy" | "idle", toolName?: string) {
   } catch {}
 }
 
+function logAction(message: string): void {
+  const timestamp = new Date().toISOString();
+  const line = `[${timestamp}] ${message.replace(/[\r\n]+/g, " ")}\n`;
+  appendFile(join(PROJECT_DIR, "err.log"), line, "utf8").catch((error) => {
+    console.error(`[${timestamp}] [action-log-write-failed] ${error instanceof Error ? error.message : String(error)}`);
+  });
+}
+
+function logOutput(label: string, value: string): void {
+  const trimmed = value.trim();
+  if (!trimmed) return;
+  const safe = trimmed.length > 4000 ? `${trimmed.slice(0, 4000)} … [truncated]` : trimmed;
+  logAction(`${label}: ${safe}`);
+}
+
 async function withStatusTracking<T>(toolName: string, fn: () => Promise<T>): Promise<T> {
+  const started = Date.now();
+  logAction(`TOOL START ${toolName}`);
   updateStatusFile("busy", toolName);
-  try { return await fn(); } finally { updateStatusFile("idle", toolName); }
+  try {
+    const result = await fn();
+    logAction(`TOOL FINISH ${toolName} status=ok duration_ms=${Date.now() - started}`);
+    return result;
+  } catch (error) {
+    logAction(`TOOL FINISH ${toolName} status=error duration_ms=${Date.now() - started} error=${error instanceof Error ? error.message : String(error)}`);
+    throw error;
+  } finally { updateStatusFile("idle", toolName); }
 }
 
 // --- Auto-update -------------------------------------------------------------
@@ -89,14 +113,17 @@ function audit(tool: string, detail: unknown): void {
 interface ShResult { code: number; stdout: string; stderr: string; ms: number; timedOut: boolean; }
 function sh(command: string, opts: { timeoutMs?: number; cwd?: string } = {}): Promise<ShResult> {
   const start = Date.now();
+  logAction(`COMMAND START cwd=${opts.cwd ?? PROJECT_DIR} command=${command}`);
   return new Promise((res) => {
     execFile("/bin/zsh", ["-f", "-c", command], { timeout: opts.timeoutMs ?? HARD_TIMEOUT, maxBuffer: MAX_BUFFER, env: childEnv(), cwd: opts.cwd }, (err: any, stdout: string, stderr: string) => {
       const ms = Date.now() - start;
-      if (err) {
-        res({ code: typeof err.code === "number" ? err.code : 1, stdout: stdout ?? "", stderr: stderr || err.message || "", ms, timedOut: Boolean(err.killed) && err.signal === "SIGTERM" });
-      } else {
-        res({ code: 0, stdout: stdout ?? "", stderr: stderr ?? "", ms, timedOut: false });
-      }
+      const result: ShResult = err
+        ? { code: typeof err.code === "number" ? err.code : 1, stdout: stdout ?? "", stderr: stderr || err.message || "", ms, timedOut: Boolean(err.killed) && err.signal === "SIGTERM" }
+        : { code: 0, stdout: stdout ?? "", stderr: stderr ?? "", ms, timedOut: false };
+      logAction(`COMMAND FINISH exit=${result.code} timed_out=${result.timedOut} duration_ms=${ms}`);
+      logOutput("stdout", result.stdout);
+      logOutput("stderr", result.stderr);
+      res(result);
     });
   });
 }
