@@ -9,6 +9,9 @@ class StatusBarApp: NSObject, NSApplicationDelegate {
     var isBusy = false
     var opacity: CGFloat = 1.0
     var increasing = false
+    private var projectDirectory: String {
+        URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().standardizedFileURL.path
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusBarItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -66,16 +69,32 @@ class StatusBarApp: NSObject, NSApplicationDelegate {
     }
 
     @objc func restartBridge() {
-        let script = "launchctl kickstart -k gui/\(getuid())/dev.caseymcdougal.bashmcp"
-        shell(script)
+        shell("launchctl kickstart -k gui/\(getuid())/com.poke.macbridge")
     }
 
     @objc func openProjectFolder() {
-        shell("open /Users/caseymcdougal/local-bash-mcp")
+        shell("open \"\(projectDirectory)\"")
     }
 
     @objc func tailLogs() {
-        shell("osascript -e 'tell application \"Terminal\" to do script \"tail -f /Users/caseymcdougal/local-bash-mcp/err.log\"'")
+        let logPath = URL(fileURLWithPath: projectDirectory).appendingPathComponent("err.log").path
+        let commandPath = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("poke-mac-bridge-tail-logs.command")
+        let quotedLogPath = "'" + logPath.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let script = "#!/bin/zsh\nLOG_PATH=\(quotedLogPath)\nclear\necho \"=== Poke Mac Bridge Live Logs ===\"\ntail -f \"$LOG_PATH\"\n"
+        do {
+            try script.write(to: commandPath, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: commandPath.path)
+            if let itermURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.googlecode.iterm2") {
+                let configuration = NSWorkspace.OpenConfiguration()
+                NSWorkspace.shared.open([commandPath], withApplicationAt: itermURL, configuration: configuration) { _, error in
+                    if let error = error { NSLog("Unable to open logs in iTerm2: \(error)") }
+                }
+            } else if !NSWorkspace.shared.open(commandPath) {
+                shell("open \"\(commandPath.path)\"")
+            }
+        } catch {
+            NSLog("Unable to create log tail command: \(error)")
+        }
     }
 
     @objc func copySSEURL() {
@@ -87,9 +106,9 @@ class StatusBarApp: NSObject, NSApplicationDelegate {
     @discardableResult
     func shell(_ command: String) -> Int32 {
         let task = Process()
-        task.launchPath = "/bin/zsh"
+        task.executableURL = URL(fileURLWithPath: "/bin/zsh")
         task.arguments = ["-c", command]
-        task.launch()
+        try? task.run()
         task.waitUntilExit()
         return task.terminationStatus
     }
