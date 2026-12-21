@@ -82,7 +82,7 @@ function childEnv(): NodeJS.ProcessEnv {
 }
 
 function audit(tool: string, detail: unknown): void {
-  const line = JSON.stringify({ ts: new Date().toISOString(), tool, detail }) + "\\n";
+  const line = JSON.stringify({ ts: new Date().toISOString(), tool, detail }) + "\n";
   appendFile(AUDIT_LOG, line).catch(() => {});
 }
 
@@ -116,13 +116,13 @@ const json = (obj: unknown) => ({ content: [{ type: "text" as const, text: JSON.
 const fail = (obj: unknown) => ({ isError: true, content: [{ type: "text" as const, text: JSON.stringify(obj, null, 2) }] });
 
 function miniDiff(oldStr: string, newStr: string): string {
-  const a = oldStr.split("\\n"); const b = newStr.split("\\n");
+  const a = oldStr.split("\n"); const b = newStr.split("\n");
   let p = 0; while (p < a.length && p < b.length && a[p] === b[p]) p++;
   let s = 0; while (s < a.length - p && s < b.length - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
   const lines: string[] = [`@@ -${p + 1},${a.length - p - s} +${p + 1},${b.length - p - s} @@`];
   for (let i = p; i < a.length - s; i++) lines.push(`-${a[i]}`);
   for (let i = p; i < b.length - s; i++) lines.push(`+${b[i]}`);
-  return lines.join("\\n");
+  return lines.join("\n");
 }
 
 function looksBinary(buf: Buffer): boolean {
@@ -132,8 +132,8 @@ function looksBinary(buf: Buffer): boolean {
 }
 
 function tailLines(s: string, n: number): string {
-  const lines = s.split("\\n");
-  return lines.slice(Math.max(0, lines.length - n)).join("\\n");
+  const lines = s.split("\n");
+  return lines.slice(Math.max(0, lines.length - n)).join("\n");
 }
 
 interface Job { id: string; command: string; cwd?: string; pid?: number; startedAt: string; endedAt?: string; status: "running" | "exited" | "killed" | "error"; code?: number | null; signal?: string | null; error?: string; outFile: string; errFile: string; }

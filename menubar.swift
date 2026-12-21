@@ -9,9 +9,8 @@ class StatusBarApp: NSObject, NSApplicationDelegate {
     var isBusy = false
     var opacity: CGFloat = 1.0
     var increasing = false
-    private let homeDirectory = FileManager.default.homeDirectoryForCurrentUser.path
     private var projectDirectory: String {
-        URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
+        URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().standardizedFileURL.path
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -54,7 +53,7 @@ class StatusBarApp: NSObject, NSApplicationDelegate {
             if content.hasPrefix("busy:") {
                 isBusy = true
                 let tools = content.replacingOccurrences(of: "busy:", with: "")
-                statusMenuItem.title = "Status: Busy (\\(tools))"
+                statusMenuItem.title = "Status: Busy (\(tools))"
             } else if content == "busy" {
                 isBusy = true
                 statusMenuItem.title = "Status: Busy"
@@ -70,25 +69,47 @@ class StatusBarApp: NSObject, NSApplicationDelegate {
     }
 
     @objc func restartBridge() {
-        shell("launchctl kickstart -k gui/\\(getuid())/com.poke.macbridge")
+        shell("launchctl kickstart -k gui/\(getuid())/com.poke.macbridge")
     }
 
     @objc func openProjectFolder() {
-        shell("open \\\(projectDirectory)")
+        shell("open \"\(projectDirectory)\"")
     }
 
     @objc func tailLogs() {
         let logPath = URL(fileURLWithPath: projectDirectory).appendingPathComponent("err.log").path
-        let escapedLogPath = logPath.replacingOccurrences(of: "\\\\", with: "\\\\\\\\").replacingOccurrences(of: "\\\"", with: "\\\\\\\"")
-        shell("osascript -e 'tell application \\\"Terminal\\\" to do script \\\"tail -f \\\(escapedLogPath)\\\"'")
+        let commandPath = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("poke-mac-bridge-tail-logs.command")
+        let script = "#!/bin/zsh\nexec /usr/bin/tail -f \"\(logPath.replacingOccurrences(of: "\"", with: "\\\""))\"\n"
+        do {
+            try script.write(to: commandPath, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: commandPath.path)
+            let workspace = NSWorkspace.shared
+            if !workspace.open(commandPath) {
+                shell("open \"\(commandPath.path)\"")
+            }
+        } catch {
+            NSLog("Unable to open log tail command: \(error)")
+        }
+    }
+
+    @objc func copySSEURL() {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString("http://127.0.0.1:3000/sse", forType: .string)
+    }
+
+    func runAppleScript(_ source: String) {
+        let script = NSAppleScript(source: source)
+        var error: NSDictionary?
+        script?.executeAndReturnError(&error)
     }
 
     @discardableResult
     func shell(_ command: String) -> Int32 {
         let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        task.launchPath = "/bin/zsh"
         task.arguments = ["-c", command]
-        try? task.run()
+        task.launch()
         task.waitUntilExit()
         return task.terminationStatus
     }
